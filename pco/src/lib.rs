@@ -43,6 +43,7 @@ mod chunk_latent_decompressor;
 mod compression_intermediates;
 mod compression_table;
 mod constants;
+mod cpu_dispatch;
 mod delta;
 mod dyn_slices;
 mod histograms;

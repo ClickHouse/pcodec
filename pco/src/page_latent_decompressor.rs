@@ -11,8 +11,13 @@ use crate::macros::define_latent_enum;
 use crate::metadata::delta_encoding::LatentVarDeltaEncoding;
 use crate::{bit_reader, delta};
 
-#[inline(never)]
-unsafe fn read_offsets<L: Latent, const READ_BYTES: usize>(
+// The vectorizable body. On x86-64 it is force-inlined into the per-tier
+// trampolines below so LLVM re-runs autovectorization with the enabled
+// instruction sets; elsewhere it stays a single out-of-line specialization
+// (see the aarch64 note on `force_export!`).
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
+unsafe fn read_offsets_impl<L: Latent, const READ_BYTES: usize>(
   reader: &mut BitReader,
   offset_bits_csum: &[u32],
   offset_bits: &[u32],
@@ -43,6 +48,57 @@ unsafe fn read_offsets<L: Latent, const READ_BYTES: usize>(
   reader.bits_past_byte = final_bit_idx as Bitlen % 8;
 }
 
+// x86-64 runtime-dispatched trampolines. Each recompiles `read_offsets_impl`
+// with a higher micro-architecture level enabled; the widest one supported by
+// the running CPU is picked by `read_offsets`. See `cpu_dispatch`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,avx2,bmi1,bmi2,fma,f16c,lzcnt,popcnt,sse4.2")]
+unsafe fn read_offsets_v3<L: Latent, const READ_BYTES: usize>(
+  reader: &mut BitReader,
+  offset_bits_csum: &[u32],
+  offset_bits: &[u32],
+  latents: &mut [L],
+  n: usize,
+) {
+  read_offsets_impl::<L, READ_BYTES>(reader, offset_bits_csum, offset_bits, latents, n)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+  enable = "avx,avx2,bmi1,bmi2,fma,f16c,lzcnt,popcnt,sse4.2,avx512f,avx512bw,avx512cd,avx512dq,avx512vl"
+)]
+unsafe fn read_offsets_v4<L: Latent, const READ_BYTES: usize>(
+  reader: &mut BitReader,
+  offset_bits_csum: &[u32],
+  offset_bits: &[u32],
+  latents: &mut [L],
+  n: usize,
+) {
+  read_offsets_impl::<L, READ_BYTES>(reader, offset_bits_csum, offset_bits, latents, n)
+}
+
+// Runtime dispatcher. Keeps the original name/signature so callers are unchanged.
+#[inline(always)]
+unsafe fn read_offsets<L: Latent, const READ_BYTES: usize>(
+  reader: &mut BitReader,
+  offset_bits_csum: &[u32],
+  offset_bits: &[u32],
+  latents: &mut [L],
+  n: usize,
+) {
+  #[cfg(target_arch = "x86_64")]
+  match crate::cpu_dispatch::tier() {
+    crate::cpu_dispatch::Tier::V4 => {
+      return read_offsets_v4::<L, READ_BYTES>(reader, offset_bits_csum, offset_bits, latents, n);
+    }
+    crate::cpu_dispatch::Tier::V3 => {
+      return read_offsets_v3::<L, READ_BYTES>(reader, offset_bits_csum, offset_bits, latents, n);
+    }
+    crate::cpu_dispatch::Tier::Baseline => {}
+  }
+  read_offsets_impl::<L, READ_BYTES>(reader, offset_bits_csum, offset_bits, latents, n)
+}
+
 // Here we do something very strange to ensure vectorization of
 // decompress_offsets on aarch64: we force specializations to be exported by the
 // pco compiled library, as opposed to downstream compilation units. I'm not
@@ -51,7 +107,7 @@ macro_rules! force_export {
   ($name: ident, $l: ty, $rb: literal) => {
     #[used]
     static $name: unsafe fn(&mut BitReader, &[u32], &[u32], &mut [$l], usize) =
-      read_offsets::<$l, $rb>;
+      read_offsets_impl::<$l, $rb>;
   };
 }
 force_export!(_FORCE_EXPORT_U8_4, u8, 4);
