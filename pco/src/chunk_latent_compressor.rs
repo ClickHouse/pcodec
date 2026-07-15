@@ -37,8 +37,9 @@ unsafe fn uninit_vec<T>(n: usize) -> Vec<T> {
 // of referring back to `dst` (recent values of which will be in L1 cache). If
 // a write exceeds 56 bits, we may need to shift target_u64 by 64 bits, which
 // would be an overflow panic.
-#[inline(never)]
-unsafe fn write_short_uints<U: ReadWriteUint>(
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
+unsafe fn write_short_uints_impl<U: ReadWriteUint>(
   vals: &[U],
   bitlens: &[Bitlen],
   mut stale_byte_idx: usize,
@@ -63,8 +64,9 @@ unsafe fn write_short_uints<U: ReadWriteUint>(
   (stale_byte_idx, bits_past_byte)
 }
 
-#[inline(never)]
-unsafe fn write_uints<U: ReadWriteUint, const MAX_U64S: usize>(
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
+unsafe fn write_uints_impl<U: ReadWriteUint, const MAX_U64S: usize>(
   vals: &[U],
   bitlens: &[Bitlen],
   mut stale_byte_idx: usize,
@@ -78,6 +80,138 @@ unsafe fn write_uints<U: ReadWriteUint, const MAX_U64S: usize>(
     bits_past_byte += bitlen;
   }
   (stale_byte_idx, bits_past_byte)
+}
+
+// x86-64 runtime-dispatched trampolines + dispatchers for the offset/ANS bit
+// packing loops, mirroring the decode side in `page_latent_decompressor`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,avx2,bmi1,bmi2,fma,f16c,lzcnt,popcnt,sse4.2")]
+unsafe fn write_short_uints_v3<U: ReadWriteUint>(
+  vals: &[U],
+  bitlens: &[Bitlen],
+  stale_byte_idx: usize,
+  bits_past_byte: Bitlen,
+  dst: &mut [u8],
+) -> (usize, Bitlen) {
+  write_short_uints_impl::<U>(vals, bitlens, stale_byte_idx, bits_past_byte, dst)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+  enable = "avx,avx2,bmi1,bmi2,fma,f16c,lzcnt,popcnt,sse4.2,avx512f,avx512bw,avx512cd,avx512dq,avx512vl"
+)]
+unsafe fn write_short_uints_v4<U: ReadWriteUint>(
+  vals: &[U],
+  bitlens: &[Bitlen],
+  stale_byte_idx: usize,
+  bits_past_byte: Bitlen,
+  dst: &mut [u8],
+) -> (usize, Bitlen) {
+  write_short_uints_impl::<U>(vals, bitlens, stale_byte_idx, bits_past_byte, dst)
+}
+
+#[inline(always)]
+unsafe fn write_short_uints<U: ReadWriteUint>(
+  vals: &[U],
+  bitlens: &[Bitlen],
+  stale_byte_idx: usize,
+  bits_past_byte: Bitlen,
+  dst: &mut [u8],
+) -> (usize, Bitlen) {
+  #[cfg(target_arch = "x86_64")]
+  match crate::cpu_dispatch::tier() {
+    crate::cpu_dispatch::Tier::V4 => {
+      return write_short_uints_v4::<U>(vals, bitlens, stale_byte_idx, bits_past_byte, dst);
+    }
+    crate::cpu_dispatch::Tier::V3 => {
+      return write_short_uints_v3::<U>(vals, bitlens, stale_byte_idx, bits_past_byte, dst);
+    }
+    crate::cpu_dispatch::Tier::Baseline => {}
+  }
+  write_short_uints_impl::<U>(vals, bitlens, stale_byte_idx, bits_past_byte, dst)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,avx2,bmi1,bmi2,fma,f16c,lzcnt,popcnt,sse4.2")]
+unsafe fn write_uints_v3<U: ReadWriteUint, const MAX_U64S: usize>(
+  vals: &[U],
+  bitlens: &[Bitlen],
+  stale_byte_idx: usize,
+  bits_past_byte: Bitlen,
+  dst: &mut [u8],
+) -> (usize, Bitlen) {
+  write_uints_impl::<U, MAX_U64S>(vals, bitlens, stale_byte_idx, bits_past_byte, dst)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+  enable = "avx,avx2,bmi1,bmi2,fma,f16c,lzcnt,popcnt,sse4.2,avx512f,avx512bw,avx512cd,avx512dq,avx512vl"
+)]
+unsafe fn write_uints_v4<U: ReadWriteUint, const MAX_U64S: usize>(
+  vals: &[U],
+  bitlens: &[Bitlen],
+  stale_byte_idx: usize,
+  bits_past_byte: Bitlen,
+  dst: &mut [u8],
+) -> (usize, Bitlen) {
+  write_uints_impl::<U, MAX_U64S>(vals, bitlens, stale_byte_idx, bits_past_byte, dst)
+}
+
+#[inline(always)]
+unsafe fn write_uints<U: ReadWriteUint, const MAX_U64S: usize>(
+  vals: &[U],
+  bitlens: &[Bitlen],
+  stale_byte_idx: usize,
+  bits_past_byte: Bitlen,
+  dst: &mut [u8],
+) -> (usize, Bitlen) {
+  #[cfg(target_arch = "x86_64")]
+  match crate::cpu_dispatch::tier() {
+    crate::cpu_dispatch::Tier::V4 => {
+      return write_uints_v4::<U, MAX_U64S>(vals, bitlens, stale_byte_idx, bits_past_byte, dst);
+    }
+    crate::cpu_dispatch::Tier::V3 => {
+      return write_uints_v3::<U, MAX_U64S>(vals, bitlens, stale_byte_idx, bits_past_byte, dst);
+    }
+    crate::cpu_dispatch::Tier::Baseline => {}
+  }
+  write_uints_impl::<U, MAX_U64S>(vals, bitlens, stale_byte_idx, bits_past_byte, dst)
+}
+
+// Offset = latent - lower, a plain elementwise subtract that autovectorizes.
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
+fn set_offsets_impl<L: Latent>(latents: &[L], lowers: &[L], offsets: &mut [L]) {
+  for (offset, (&latent, &lower)) in offsets.iter_mut().zip(latents.iter().zip(lowers.iter())) {
+    *offset = latent - lower;
+  }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,avx2,bmi1,bmi2,fma,f16c,lzcnt,popcnt,sse4.2")]
+unsafe fn set_offsets_v3<L: Latent>(latents: &[L], lowers: &[L], offsets: &mut [L]) {
+  set_offsets_impl::<L>(latents, lowers, offsets)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+  enable = "avx,avx2,bmi1,bmi2,fma,f16c,lzcnt,popcnt,sse4.2,avx512f,avx512bw,avx512cd,avx512dq,avx512vl"
+)]
+unsafe fn set_offsets_v4<L: Latent>(latents: &[L], lowers: &[L], offsets: &mut [L]) {
+  set_offsets_impl::<L>(latents, lowers, offsets)
+}
+
+#[inline(always)]
+fn set_offsets_dispatch<L: Latent>(latents: &[L], lowers: &[L], offsets: &mut [L]) {
+  #[cfg(target_arch = "x86_64")]
+  unsafe {
+    match crate::cpu_dispatch::tier() {
+      crate::cpu_dispatch::Tier::V4 => return set_offsets_v4::<L>(latents, lowers, offsets),
+      crate::cpu_dispatch::Tier::V3 => return set_offsets_v3::<L>(latents, lowers, offsets),
+      crate::cpu_dispatch::Tier::Baseline => {}
+    }
+  }
+  set_offsets_impl::<L>(latents, lowers, offsets);
 }
 
 #[derive(Clone, Debug)]
@@ -181,14 +315,8 @@ impl<L: Latent> ChunkLatentCompressor<L> {
     }
   }
 
-  #[inline(never)]
   fn set_offsets(&self, latents: &[L], offsets: &mut [L]) {
-    for (offset, (&latent, &lower)) in offsets
-      .iter_mut()
-      .zip(latents.iter().zip(self.scratch.lowers.iter()))
-    {
-      *offset = latent - lower;
-    }
+    set_offsets_dispatch::<L>(latents, &self.scratch.lowers.0, offsets);
   }
 
   fn dissect_batch(
