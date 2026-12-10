@@ -3,6 +3,10 @@ use std::env;
 const DISMISS_WARNINGS_VAR: &str = "PCO_DISMISS_BUILD_WARNINGS";
 
 fn main() {
+  // Without this, Cargo does not rerun the build script when the variable is
+  // set or unset, and keeps replaying the cached warning of the previous run.
+  println!("cargo:rerun-if-env-changed={}", DISMISS_WARNINGS_VAR);
+
   if cfg!(target_arch = "x86_64")
     && env::var("PROFILE").unwrap_or("".to_string()) == "release"
     && env::var(DISMISS_WARNINGS_VAR).unwrap_or("".to_string()) != "1"
