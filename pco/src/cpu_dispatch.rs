@@ -30,7 +30,7 @@ mod x86 {
     pub enum Tier {
         /// The crate compile baseline (whatever `-C target-cpu` / `target-feature` was used).
         Baseline = 0,
-        /// x86-64-v3: AVX2 + BMI1/BMI2 + FMA + F16C + LZCNT (Haswell and later).
+        /// x86-64-v3: AVX+AVX2, BMI1/BMI2, FMA, F16C, LZCNT, POPCNT, SSE4.2 (Haswell and later).
         V3 = 1,
         /// x86-64-v4: AVX-512 F/BW/CD/DQ/VL on top of v3 (Skylake-X and later).
         V4 = 2,
@@ -42,21 +42,36 @@ mod x86 {
     #[cold]
     #[inline(never)]
     fn detect() -> Tier {
-        // v4 = the AVX-512 subset required by the psABI x86-64-v4 level.
-        if is_x86_feature_detected!("avx512f")
+        // The runtime check for a tier must require *every* feature that the
+        // correspondingly-compiled trampolines enable via `#[target_feature]`
+        // (see `page_latent_decompressor` and `chunk_latent_compressor`). If the
+        // check accepted a subset, LLVM would be free to emit an instruction from
+        // the wider enabled set that the running CPU or VM does not support and
+        // raise `SIGILL`. Keep this in lockstep with those attributes.
+
+        // v3 = the full psABI x86-64-v3 feature set enabled by the `*_v3` trampolines.
+        let has_v3 = is_x86_feature_detected!("avx")
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi1")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+            && is_x86_feature_detected!("lzcnt")
+            && is_x86_feature_detected!("popcnt")
+            && is_x86_feature_detected!("sse4.2");
+
+        // v4 = the AVX-512 subset required by the psABI x86-64-v4 level, enabled by
+        // the `*_v4` trampolines on top of the full v3 set.
+        if has_v3
+            && is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512cd")
             && is_x86_feature_detected!("avx512dq")
             && is_x86_feature_detected!("avx512vl")
-            && is_x86_feature_detected!("bmi1")
-            && is_x86_feature_detected!("bmi2")
         {
             return Tier::V4;
         }
-        if is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("bmi1")
-            && is_x86_feature_detected!("bmi2")
-            && is_x86_feature_detected!("fma")
+        if has_v3
         {
             return Tier::V3;
         }
